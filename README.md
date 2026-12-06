@@ -30,14 +30,29 @@ jobs:
 Pin to a tag (`@v1`) or a commit SHA — not `@main`. This workflow can
 rewrite your branches, so you want to know which version is doing it.
 
+### Versioning
+
+`v1` is a **moving major tag**, the usual convention for shared Actions
+workflows: it is force-moved to the newest commit that is still
+backwards-compatible for callers, so a caller pinned to `@v1` picks up fixes
+without editing anything. Breaking changes to the inputs or to the behaviour
+get a new major tag (`v2`) and leave `v1` where it is.
+
+If you would rather not be moved under, pin a commit SHA instead.
+
 ### Inputs
 
 | Input | Required | Default | Meaning |
 | --- | --- | --- | --- |
 | `formatters` | yes | — | Space-separated list from the allowlist below. |
-| `cargo-manifests` | no | `Cargo.toml` | Space-separated `Cargo.toml` paths, one per workspace. |
+| `cargo-manifests` | no | `Cargo.toml` | Space-separated `Cargo.toml` paths, one per workspace. Read and validated **only** when `formatters` includes `cargo-fmt`; repositories with no Rust can leave it alone. |
 | `ci-workflows` | no | `""` | Space-separated workflow file names to dispatch after a fix. |
 | `toolchain` | no | `stable` | Rust toolchain used for `rustfmt`. |
+
+Because `cargo-manifests` defaults to `Cargo.toml`, it is skipped entirely
+unless `cargo-fmt` was asked for — otherwise every non-Rust caller would
+fail on a Rust input it never uses. Asking for `cargo-fmt` *with* an empty
+`cargo-manifests` is an error rather than a silent no-op.
 
 ### Formatter allowlist
 

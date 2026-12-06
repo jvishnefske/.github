@@ -124,19 +124,33 @@ jobs:
           done
           # Paths and workflow names end up as command arguments, so they get
           # a character allowlist too.
-          for m in $CARGO_MANIFESTS; do
-            case "$m" in
-              *[!A-Za-z0-9._/-]*) echo "::error::bad cargo-manifests entry '$m'"; exit 1 ;;
-            esac
-            case "$m" in
-              */Cargo.toml | Cargo.toml) ;;
-              *) echo "::error::cargo-manifests entry '$m' is not a Cargo.toml"; exit 1 ;;
-            esac
-            if [ ! -f "$m" ]; then
-              echo "::error::cargo-manifests entry '$m' does not exist"
+          #
+          # cargo-manifests is only ever read by the cargo-fmt branch, so it
+          # is only validated when cargo-fmt was asked for. Checking it
+          # unconditionally failed every caller with no Rust in it: the
+          # default is `Cargo.toml`, and in those repositories that file does
+          # not exist, so a prettier-only job died on a Rust input it never
+          # used.
+          # shellcheck disable=SC2086 # deliberate word splitting
+          if printf '%s\n' $FORMATTERS | grep -qxF cargo-fmt; then
+            if [ -z "${CARGO_MANIFESTS// /}" ]; then
+              echo "::error::'cargo-fmt' was requested but 'cargo-manifests' is empty; cargo fmt would format nothing"
               exit 1
             fi
-          done
+            for m in $CARGO_MANIFESTS; do
+              case "$m" in
+                *[!A-Za-z0-9._/-]*) echo "::error::bad cargo-manifests entry '$m'"; exit 1 ;;
+              esac
+              case "$m" in
+                */Cargo.toml | Cargo.toml) ;;
+                *) echo "::error::cargo-manifests entry '$m' is not a Cargo.toml"; exit 1 ;;
+              esac
+              if [ ! -f "$m" ]; then
+                echo "::error::cargo-manifests entry '$m' does not exist"
+                exit 1
+              fi
+            done
+          fi
           for w in $CI_WORKFLOWS; do
             case "$w" in
               *[!A-Za-z0-9._-]*) echo "::error::bad ci-workflows entry '$w'"; exit 1 ;;
