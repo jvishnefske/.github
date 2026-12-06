@@ -94,19 +94,45 @@ with:
    Reset to the new head, re-run the formatters there, and add a normal
    commit `style: format (autofix)` with a plain push. If *that* fails, the
    job exits non-zero with the reason.
-7. **Re-run the gates.** A push made with `GITHUB_TOKEN` does not trigger
-   workflows, so each `ci-workflows` entry is dispatched with
-   `gh workflow run <file> --ref <branch>`. A dispatched run's check runs land
-   on the branch's new head — which is the PR's head — so PR checks and
-   required checks (matched by job name) are satisfied.
+7. **Re-run the gates.** See below.
 8. **Job summary** lists the files that were reformatted.
 
 If the head commit is a merge commit, step 5 adds a commit instead of
 amending.
 
+### How the gates get re-run (step 7)
+
+A push made with `GITHUB_TOKEN` does not run workflows. But GitHub still
+*creates* the `synchronize` workflow runs it would have started, and parks
+them at conclusion `action_required`. Step 7 finds those runs for the new
+head SHA and approves them, so they execute as genuine `pull_request` runs.
+
+That detail matters, because **a `workflow_dispatch` run does not satisfy a
+required status check.** Measured on `jvishnefske/autofix-sandbox`: after the
+amend, `gh workflow run ci.yml --ref <branch>` produced a check run named
+`Format` with conclusion `success`, on the PR's head SHA, associated with the
+PR — and the merge API still answered
+
+```
+Required status check "Format" is expected.
+```
+
+with `mergeStateStatus: BLOCKED` and an empty `statusCheckRollup`. Approving
+the parked `pull_request` run instead put `Format: SUCCESS` in the rollup and
+moved the PR to `CLEAN`.
+
+So approval is the mechanism; `ci-workflows` is only the fallback, used when
+the token is not permitted to approve. It is worth setting anyway — a
+dispatched run still *shows* the gates passing on the new commit, even if a
+required check won't count it.
+
+Approving also re-runs this workflow itself on the amended head, which is why
+the loop guard in step 2 exists.
+
 ### Requirements on the caller
 
-- The dispatched workflows need `workflow_dispatch` in their `on:`.
+- `ci-workflows` entries need `workflow_dispatch` in their `on:` (fallback
+  path only).
 - `permissions: { contents: write, actions: write, pull-requests: read }`.
   A reusable workflow's token cannot exceed the caller's.
 - If `main`-style branch protection also applies to PR branches and blocks

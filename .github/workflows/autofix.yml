@@ -345,28 +345,74 @@ jobs:
           echo "::error::Could not push the formatting fix to $BRANCH -- the branch moved again, or the token cannot write to it (branch protection?). Run the formatters locally and push."
           exit 1
 
-      # The push above was made with GITHUB_TOKEN, so it triggered nothing.
-      # Dispatch the gates explicitly; they attach to the new head SHA.
+      # A push made with GITHUB_TOKEN does not run workflows -- but GitHub
+      # still *creates* the `synchronize` runs it would have started and
+      # parks them at conclusion `action_required`. Approving those is the
+      # only way to get real `pull_request` check runs onto the new head,
+      # and real pull_request check runs are the only thing a required
+      # status check accepts: a workflow_dispatch run reports a check run on
+      # the same SHA, and the merge API still answers `Required status check
+      # "Format" is expected.` (measured). So approve first; dispatch is the
+      # fallback for when the token is not allowed to approve.
       - name: Re-run the CI gates on the fixed commit
-        id: dispatch
+        id: rerun
         if: steps.guard.outputs.skip != 'true' && steps.fix.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           BRANCH: ${{ github.event.pull_request.head.ref }}
+          NEW_SHA: ${{ steps.fix.outputs.sha }}
           CI_WORKFLOWS: ${{ inputs.ci-workflows }}
         run: |
           set -euo pipefail
-          if [ -z "${CI_WORKFLOWS// /}" ]; then
-            echo "No ci-workflows given; nothing to dispatch."
+
+          # The parked runs appear a few seconds after the push.
+          parked=""
+          for _ in $(seq 1 12); do
+            parked=$(gh api --paginate \
+              "repos/$GH_REPO/actions/runs?event=pull_request&head_sha=$NEW_SHA" \
+              --jq '.workflow_runs[] | select(.conclusion == "action_required") | .id' \
+              | sort -u)
+            [ -n "$parked" ] && break
+            sleep 5
+          done
+
+          approved=0
+          failed=0
+          for id in $parked; do
+            name=$(gh api "repos/$GH_REPO/actions/runs/$id" --jq '.name')
+            if gh api -X POST "repos/$GH_REPO/actions/runs/$id/approve" > /dev/null 2>&1; then
+              echo "Approved run $id ($name)."
+              approved=$((approved + 1))
+            else
+              echo "::warning::Could not approve run $id ($name)."
+              failed=$((failed + 1))
+            fi
+          done
+
+          if [ "$approved" -gt 0 ]; then
+            echo "Approved $approved parked pull_request run(s) on $NEW_SHA."
+            echo "rerun=approve" >> "$GITHUB_OUTPUT"
+            echo "approved=$approved" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # Give the ref a moment to settle before dispatching against it.
-          sleep 5
+
+          if [ -z "$parked" ]; then
+            echo "::warning::No parked pull_request runs found for $NEW_SHA."
+          fi
+
+          if [ -z "${CI_WORKFLOWS// /}" ]; then
+            echo "::warning::Nothing approved and no ci-workflows given -- the PR's checks will stay on the old commit."
+            echo "rerun=none" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Falling back to workflow_dispatch. Note: dispatched check runs do not satisfy required status checks."
           for w in $CI_WORKFLOWS; do
             echo "gh workflow run $w --ref $BRANCH"
             gh workflow run "$w" --ref "$BRANCH"
           done
+          echo "rerun=dispatch" >> "$GITHUB_OUTPUT"
 
       - name: Summary
         if: always() && steps.guard.outputs.skip != 'true'
@@ -389,6 +435,11 @@ jobs:
                 fallback) echo "Lease failed; added \`${{ steps.fix.outputs.sha }}\` on top of \`$BRANCH\`." ;;
                 commit-on-merge) echo "Head was a merge; added \`${{ steps.fix.outputs.sha }}\`." ;;
                 *) echo 'Push failed -- see the log.' ;;
+              esac
+              case "${{ steps.rerun.outputs.rerun }}" in
+                approve) echo "Re-ran the gates by approving ${{ steps.rerun.outputs.approved }} parked \`pull_request\` run(s)." ;;
+                dispatch) echo 'Could not approve the parked runs; dispatched the gates instead (these do not satisfy required checks).' ;;
+                none) echo 'The gates were not re-run -- PR checks are still on the previous commit.' ;;
               esac
               echo
               echo '### Files reformatted'
