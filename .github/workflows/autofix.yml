@@ -1,0 +1,399 @@
+# Format autofix: when a pull request has formatting issues, fix them in
+# place and amend the PR's head commit, then re-run the CI gates on the
+# fixed commit.
+#
+# Why amend rather than add a commit: the PR history stays the author's,
+# with one extra `Formatted-by: autofix` trailer, and no "fix formatting"
+# noise. The amend is a force-push under a lease on the SHA the job saw,
+# so a concurrent human push is never clobbered -- it falls back to a
+# plain commit on top of the new head instead.
+#
+# Why the dispatch: a push made with GITHUB_TOKEN does not trigger
+# workflows, so the gates would sit on the old SHA forever. A
+# workflow_dispatch does run, and its check runs land on the branch's new
+# head -- which is the PR's head -- so PR checks and required checks
+# (matched by job name) are satisfied.
+#
+# Callers: see README.md. Pin this workflow to a tag or SHA.
+name: Autofix
+
+on:
+  workflow_call:
+    inputs:
+      formatters:
+        description: >-
+          Space-separated formatters to run, from the allowlist:
+          cargo-fmt ruff nixfmt nixpkgs-fmt clang-format prettier shfmt taplo.
+          Each maps to a fixed command; nothing from this input is executed.
+        required: true
+        type: string
+      cargo-manifests:
+        description: >-
+          Space-separated Cargo.toml paths for cargo-fmt, one per workspace.
+          Nested crates excluded from the root workspace need their own entry.
+        required: false
+        type: string
+        default: Cargo.toml
+      ci-workflows:
+        description: >-
+          Space-separated workflow file names to dispatch on the PR branch
+          after a fix is pushed, e.g. "ci.yml". Each needs workflow_dispatch.
+        required: false
+        type: string
+        default: ""
+      toolchain:
+        description: Rust toolchain for rustfmt.
+        required: false
+        type: string
+        default: stable
+
+permissions:
+  contents: write # amend and force-push the PR head
+  actions: write # dispatch the CI workflows
+  pull-requests: read
+
+jobs:
+  autofix:
+    name: Autofix (format)
+    # Forks: the token is read-only there and the head repo is not ours.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    env:
+      # Pinned tool versions. A new upstream release must not change what
+      # this workflow does to anyone's code.
+      RUFF_VERSION: 0.17.6
+      CLANG_FORMAT_VERSION: 23.1.5
+      PRETTIER_VERSION: 3.10.2
+      SHFMT_VERSION: v3.15.0
+      TAPLO_VERSION: 0.10.0
+      # nixfmt and nixpkgs-fmt come from this nixpkgs revision.
+      NIXPKGS_REV: c555305170f8bdcc9d420912c04cdf3d6d61d08c
+      BOT_NAME: github-actions[bot]
+      BOT_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+      TRAILER: "Formatted-by: autofix"
+    steps:
+      # The head branch, not the merge ref: we are going to rewrite it.
+      - name: Check out the PR head branch
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.0.0
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      # Loop guard. Our own push cannot re-trigger a workflow (GITHUB_TOKEN),
+      # but a re-run or a human `synchronize` on an already-fixed head can,
+      # and amending an amend would churn the branch.
+      - name: Loop guard
+        id: guard
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          committer=$(git log -1 --format=%ce "$HEAD_SHA")
+          trailers=$(git log -1 --format=%B "$HEAD_SHA" | git interpret-trailers --parse)
+          if [ "$committer" = "$BOT_EMAIL" ] || printf '%s' "$trailers" | grep -qiF "$TRAILER"; then
+            echo "Head commit $HEAD_SHA is already an autofix commit; nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Validate the inputs before installing anything: an unknown formatter
+      # is a caller bug, and failing early says so plainly.
+      - name: Resolve the formatter list
+        id: want
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          FORMATTERS: ${{ inputs.formatters }}
+          CARGO_MANIFESTS: ${{ inputs.cargo-manifests }}
+          CI_WORKFLOWS: ${{ inputs.ci-workflows }}
+        run: |
+          set -euo pipefail
+          allowed="cargo-fmt ruff nixfmt nixpkgs-fmt clang-format prettier shfmt taplo"
+          if [ -z "${FORMATTERS// /}" ]; then
+            echo "::error::input 'formatters' is empty"
+            exit 1
+          fi
+          for f in $FORMATTERS; do
+            case " $allowed " in
+              *" $f "*) ;;
+              *) echo "::error::unknown formatter '$f'; allowed: $allowed"; exit 1 ;;
+            esac
+          done
+          # Paths and workflow names end up as command arguments, so they get
+          # a character allowlist too.
+          for m in $CARGO_MANIFESTS; do
+            case "$m" in
+              *[!A-Za-z0-9._/-]*) echo "::error::bad cargo-manifests entry '$m'"; exit 1 ;;
+            esac
+            case "$m" in
+              */Cargo.toml | Cargo.toml) ;;
+              *) echo "::error::cargo-manifests entry '$m' is not a Cargo.toml"; exit 1 ;;
+            esac
+            if [ ! -f "$m" ]; then
+              echo "::error::cargo-manifests entry '$m' does not exist"
+              exit 1
+            fi
+          done
+          for w in $CI_WORKFLOWS; do
+            case "$w" in
+              *[!A-Za-z0-9._-]*) echo "::error::bad ci-workflows entry '$w'"; exit 1 ;;
+            esac
+            case "$w" in
+              *.yml | *.yaml) ;;
+              *) echo "::error::ci-workflows entry '$w' is not a .yml file"; exit 1 ;;
+            esac
+          done
+          for f in $allowed; do
+            key=${f//-/_}
+            # shellcheck disable=SC2086 # deliberate word splitting
+            if printf '%s\n' $FORMATTERS | grep -qxF "$f"; then
+              echo "$key=true"
+            else
+              echo "$key=false"
+            fi
+          done >> "$GITHUB_OUTPUT"
+
+      - name: Set up rustfmt
+        if: steps.guard.outputs.skip != 'true' && steps.want.outputs.cargo_fmt == 'true'
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: ${{ inputs.toolchain }}
+          components: rustfmt
+
+      - name: Set up ruff
+        if: steps.guard.outputs.skip != 'true' && steps.want.outputs.ruff == 'true'
+        run: pipx install "ruff==$RUFF_VERSION"
+
+      - name: Set up clang-format
+        if: steps.guard.outputs.skip != 'true' && steps.want.outputs.clang_format == 'true'
+        run: pipx install "clang-format==$CLANG_FORMAT_VERSION"
+
+      - name: Set up Node (prettier)
+        if: steps.guard.outputs.skip != 'true' && steps.want.outputs.prettier == 'true'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.0.0
+        with:
+          node-version: 22
+
+      - name: Set up shfmt
+        if: steps.guard.outputs.skip != 'true' && steps.want.outputs.shfmt == 'true'
+        run: |
+          set -euo pipefail
+          url=https://github.com/mvdan/sh/releases/download/$SHFMT_VERSION/shfmt_${SHFMT_VERSION}_linux_amd64
+          curl -fsSL -o "$RUNNER_TEMP/shfmt" "$url"
+          chmod +x "$RUNNER_TEMP/shfmt"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Set up taplo
+        if: steps.guard.outputs.skip != 'true' && steps.want.outputs.taplo == 'true'
+        run: |
+          set -euo pipefail
+          url=https://github.com/tamasfe/taplo/releases/download/$TAPLO_VERSION/taplo-linux-x86_64.gz
+          curl -fsSL "$url" | gzip -d > "$RUNNER_TEMP/taplo"
+          chmod +x "$RUNNER_TEMP/taplo"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Set up Nix
+        if: >-
+          steps.guard.outputs.skip != 'true' &&
+          (steps.want.outputs.nixfmt == 'true' || steps.want.outputs.nixpkgs_fmt == 'true')
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      # One script, so the lease-fallback path below re-runs exactly the same
+      # commands on the new head. Every command here is literal: the inputs
+      # only choose which branch of the case runs, and which paths cargo-fmt
+      # is pointed at.
+      - name: Write the formatter script
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/autofix-run.sh" <<'SCRIPT'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          nixpkgs="nixpkgs/$NIXPKGS_REV"
+          # -z/-0 so paths with spaces survive; -r so an empty list is a no-op.
+          tracked() { git ls-files -z -- "$@"; }
+          for f in $FORMATTERS; do
+            echo "::group::$f"
+            case "$f" in
+              cargo-fmt)
+                for m in $CARGO_MANIFESTS; do
+                  echo "cargo fmt --all --manifest-path $m"
+                  cargo fmt --all --manifest-path "$m"
+                done
+                ;;
+              ruff)
+                ruff format .
+                ;;
+              nixfmt)
+                tracked '*.nix' | xargs -0 -r nix run "$nixpkgs#nixfmt-rfc-style" --
+                ;;
+              nixpkgs-fmt)
+                tracked '*.nix' | xargs -0 -r nix run "$nixpkgs#nixpkgs-fmt" --
+                ;;
+              clang-format)
+                tracked '*.c' '*.h' '*.cc' '*.cpp' '*.cxx' '*.hh' '*.hpp' '*.hxx' \
+                  | xargs -0 -r clang-format -i
+                ;;
+              prettier)
+                npx --yes "prettier@$PRETTIER_VERSION" --write .
+                ;;
+              shfmt)
+                tracked '*.sh' '*.bash' | xargs -0 -r shfmt -w
+                ;;
+              taplo)
+                taplo fmt
+                ;;
+            esac
+            echo "::endgroup::"
+          done
+          SCRIPT
+          chmod +x "$RUNNER_TEMP/autofix-run.sh"
+
+      - name: Run the formatters
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          FORMATTERS: ${{ inputs.formatters }}
+          CARGO_MANIFESTS: ${{ inputs.cargo-manifests }}
+        run: bash "$RUNNER_TEMP/autofix-run.sh"
+
+      - name: Amend the PR head (or commit on top) and push
+        id: fix
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          FORMATTERS: ${{ inputs.formatters }}
+          CARGO_MANIFESTS: ${{ inputs.cargo-manifests }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          ORIG_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "Already formatted."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git diff --name-only > "$RUNNER_TEMP/changed.txt"
+          echo "Reformatted:"
+          sed 's/^/  /' "$RUNNER_TEMP/changed.txt"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+          # Committer is the bot; the author of the commit we rewrite stays
+          # the author. No Co-Authored-By, no tool attribution -- just the
+          # Formatted-by trailer.
+          git config user.name "$BOT_NAME"
+          git config user.email "$BOT_EMAIL"
+
+          new_commit() {
+            git add -A
+            printf 'style: format (autofix)\n\n%s\n' "$TRAILER" > "$RUNNER_TEMP/msg"
+            git commit --no-verify --file "$RUNNER_TEMP/msg"
+          }
+
+          # A merge commit is not ours to rewrite.
+          parents=$(git rev-list --parents -1 HEAD | wc -w)
+          if [ "$parents" -gt 2 ]; then
+            echo "Head is a merge commit; adding a commit instead of amending."
+            new_commit
+            mode=commit-on-merge
+          else
+            git log -1 --format=%B \
+              | git interpret-trailers --if-exists addIfDifferent --trailer "$TRAILER" \
+              > "$RUNNER_TEMP/msg"
+            git add -A
+            GIT_AUTHOR_NAME=$(git log -1 --format=%an) \
+            GIT_AUTHOR_EMAIL=$(git log -1 --format=%ae) \
+            GIT_AUTHOR_DATE=$(git log -1 --format=%aI) \
+              git commit --amend --no-verify --file "$RUNNER_TEMP/msg"
+            mode=amend
+          fi
+
+          if [ "$mode" = amend ]; then
+            echo "Pushing the amended commit under a lease on $ORIG_SHA."
+            if git push --force-with-lease="$BRANCH:$ORIG_SHA" origin "HEAD:refs/heads/$BRANCH"; then
+              echo "mode=amend" >> "$GITHUB_OUTPUT"
+              echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::warning::Lease on $ORIG_SHA failed -- the branch moved; falling back to a new commit on the latest head."
+            # Drop our amend, take the new head, and format that instead.
+            git fetch --no-tags origin "$BRANCH"
+            git reset --hard FETCH_HEAD
+            "$RUNNER_TEMP/autofix-run.sh"
+            if [ -z "$(git status --porcelain)" ]; then
+              echo "The new head is already formatted; nothing to push."
+              echo "changed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            git diff --name-only > "$RUNNER_TEMP/changed.txt"
+            new_commit
+            mode=fallback
+          fi
+
+          if git push origin "HEAD:refs/heads/$BRANCH"; then
+            echo "mode=$mode" >> "$GITHUB_OUTPUT"
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "::error::Could not push the formatting fix to $BRANCH -- the branch moved again, or the token cannot write to it (branch protection?). Run the formatters locally and push."
+          exit 1
+
+      # The push above was made with GITHUB_TOKEN, so it triggered nothing.
+      # Dispatch the gates explicitly; they attach to the new head SHA.
+      - name: Re-run the CI gates on the fixed commit
+        id: dispatch
+        if: steps.guard.outputs.skip != 'true' && steps.fix.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          CI_WORKFLOWS: ${{ inputs.ci-workflows }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CI_WORKFLOWS// /}" ]; then
+            echo "No ci-workflows given; nothing to dispatch."
+            exit 0
+          fi
+          # Give the ref a moment to settle before dispatching against it.
+          sleep 5
+          for w in $CI_WORKFLOWS; do
+            echo "gh workflow run $w --ref $BRANCH"
+            gh workflow run "$w" --ref "$BRANCH"
+          done
+
+      - name: Summary
+        if: always() && steps.guard.outputs.skip != 'true'
+        env:
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+          {
+            echo '## Format autofix'
+            if [ "${{ steps.fix.outcome }}" = failure ]; then
+              echo
+              echo 'The fix could not be pushed -- see the job log.'
+            elif [ "${{ steps.fix.outputs.changed }}" != "true" ]; then
+              echo
+              echo 'Already formatted -- nothing to do.'
+            else
+              echo
+              case "${{ steps.fix.outputs.mode }}" in
+                amend) echo "Amended \`$BRANCH\` head as \`${{ steps.fix.outputs.sha }}\`." ;;
+                fallback) echo "Lease failed; added \`${{ steps.fix.outputs.sha }}\` on top of \`$BRANCH\`." ;;
+                commit-on-merge) echo "Head was a merge; added \`${{ steps.fix.outputs.sha }}\`." ;;
+                *) echo 'Push failed -- see the log.' ;;
+              esac
+              echo
+              echo '### Files reformatted'
+              echo '```'
+              cat "$RUNNER_TEMP/changed.txt" 2>/dev/null || echo '(none recorded)'
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

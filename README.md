@@ -1,0 +1,113 @@
+# jvishnefske/.github — shared workflows
+
+Reusable GitHub Actions workflows for this account.
+
+## `autofix.yml` — format autofix
+
+A pull request with formatting problems shouldn't need a round trip. This
+workflow runs the repo's formatters on the PR head, **amends** the head
+commit with the result, force-pushes under a lease, and then dispatches the
+CI workflows so the gates re-run on the fixed commit.
+
+The amend keeps the PR history the author's: same author, same message, plus
+a `Formatted-by: autofix` trailer. The committer is
+`github-actions[bot]`. Nothing else is added — no `Co-Authored-By`, no tool
+attribution.
+
+### Caller
+
+```yaml
+name: Autofix
+on: { pull_request: { types: [opened, synchronize, reopened] } }
+permissions: { contents: write, actions: write, pull-requests: read }
+concurrency: { group: autofix-${{ github.head_ref }}, cancel-in-progress: true }
+jobs:
+  autofix:
+    uses: jvishnefske/.github/.github/workflows/autofix.yml@v1
+    with: { formatters: "cargo-fmt", ci-workflows: "ci.yml" }
+```
+
+Pin to a tag (`@v1`) or a commit SHA — not `@main`. This workflow can
+rewrite your branches, so you want to know which version is doing it.
+
+### Inputs
+
+| Input | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `formatters` | yes | — | Space-separated list from the allowlist below. |
+| `cargo-manifests` | no | `Cargo.toml` | Space-separated `Cargo.toml` paths, one per workspace. |
+| `ci-workflows` | no | `""` | Space-separated workflow file names to dispatch after a fix. |
+| `toolchain` | no | `stable` | Rust toolchain used for `rustfmt`. |
+
+### Formatter allowlist
+
+Each name maps to a fixed command. Nothing from the inputs is ever executed
+as a command; the inputs only select which branch runs, and which paths
+`cargo fmt` is pointed at.
+
+| Name | Command | Version |
+| --- | --- | --- |
+| `cargo-fmt` | `cargo fmt --all --manifest-path <m>` for each `cargo-manifests` entry | `toolchain` input |
+| `ruff` | `ruff format .` | pinned `ruff==0.17.6` |
+| `nixfmt` | `nixfmt-rfc-style` over tracked `*.nix` | pinned nixpkgs rev |
+| `nixpkgs-fmt` | `nixpkgs-fmt` over tracked `*.nix` | pinned nixpkgs rev |
+| `clang-format` | `clang-format -i` over tracked C/C++ sources | pinned `clang-format==23.1.5` |
+| `prettier` | `npx prettier --write .` | pinned `prettier@3.10.2` |
+| `shfmt` | `shfmt -w` over tracked `*.sh`, `*.bash` | pinned `v3.15.0` |
+| `taplo` | `taplo fmt` | pinned `0.10.0` |
+
+`ruff` runs `ruff format` only, not `ruff check --fix`: lint fixes can change
+behaviour, and this workflow is only allowed to change whitespace.
+
+### Multiple workspaces
+
+Nested crates excluded from the root workspace (embedded firmware with its
+own `.cargo/config.toml` and target, say) are invisible to
+`cargo fmt --all` at the root. List each one:
+
+```yaml
+with:
+  formatters: cargo-fmt
+  cargo-manifests: >-
+    Cargo.toml
+    firmware-rp/Cargo.toml
+    bootloader-nrf52/Cargo.toml
+  ci-workflows: ci.yml
+```
+
+### Behaviour, in order
+
+1. **Skip forks.** Runs only for `pull_request` events where the head repo is
+   the base repo. A fork's token is read-only, so there is nothing to do.
+2. **Loop guard.** If the head commit is already committed by
+   `github-actions[bot]` or carries the `Formatted-by: autofix` trailer, exit
+   success without touching anything.
+3. **Check out the head branch** (not the merge ref) with full history and
+   credentials, so the branch can be rewritten.
+4. **Run the formatters.** If `git status --porcelain` is empty, exit success:
+   already formatted.
+5. **Amend.** `git commit --amend` with the original author, message and
+   author date preserved, committer `github-actions[bot]`, plus the
+   `Formatted-by: autofix` trailer. Then
+   `git push --force-with-lease=<branch>:<the SHA the job started from>`.
+6. **Lease fallback.** If the lease fails, someone pushed while the job ran.
+   Reset to the new head, re-run the formatters there, and add a normal
+   commit `style: format (autofix)` with a plain push. If *that* fails, the
+   job exits non-zero with the reason.
+7. **Re-run the gates.** A push made with `GITHUB_TOKEN` does not trigger
+   workflows, so each `ci-workflows` entry is dispatched with
+   `gh workflow run <file> --ref <branch>`. A dispatched run's check runs land
+   on the branch's new head — which is the PR's head — so PR checks and
+   required checks (matched by job name) are satisfied.
+8. **Job summary** lists the files that were reformatted.
+
+If the head commit is a merge commit, step 5 adds a commit instead of
+amending.
+
+### Requirements on the caller
+
+- The dispatched workflows need `workflow_dispatch` in their `on:`.
+- `permissions: { contents: write, actions: write, pull-requests: read }`.
+  A reusable workflow's token cannot exceed the caller's.
+- If `main`-style branch protection also applies to PR branches and blocks
+  force-pushes by the Actions token, the amend will fail; the job says so.
