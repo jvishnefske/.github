@@ -366,28 +366,44 @@ jobs:
         run: |
           set -euo pipefail
 
-          # The parked runs appear a few seconds after the push.
-          parked=""
-          for _ in $(seq 1 12); do
-            parked=$(gh api --paginate \
+          # The parked runs trickle in over the half-minute after the push --
+          # this workflow's own run is usually the last to appear. Any one
+          # left parked keeps the PR at mergeStateStatus UNSTABLE, so keep
+          # looking until nothing new has shown up for a while.
+          seen=""
+          approved=0
+          quiet=0
+          for _ in $(seq 1 30); do
+            ids=$(gh api --paginate \
               "repos/$GH_REPO/actions/runs?event=pull_request&head_sha=$NEW_SHA" \
               --jq '.workflow_runs[] | select(.conclusion == "action_required") | .id' \
               | sort -u)
-            [ -n "$parked" ] && break
-            sleep 5
-          done
-
-          approved=0
-          failed=0
-          for id in $parked; do
-            name=$(gh api "repos/$GH_REPO/actions/runs/$id" --jq '.name')
-            if gh api -X POST "repos/$GH_REPO/actions/runs/$id/approve" > /dev/null 2>&1; then
-              echo "Approved run $id ($name)."
-              approved=$((approved + 1))
+            found_new=false
+            for id in $ids; do
+              case " $seen " in
+                *" $id "*) continue ;;
+              esac
+              seen="$seen $id"
+              found_new=true
+              name=$(gh api "repos/$GH_REPO/actions/runs/$id" --jq '.name')
+              if gh api -X POST "repos/$GH_REPO/actions/runs/$id/approve" > /dev/null 2>&1; then
+                echo "Approved run $id ($name)."
+                approved=$((approved + 1))
+              else
+                echo "::warning::Could not approve run $id ($name); it will stay parked."
+              fi
+            done
+            if [ "$found_new" = true ]; then
+              quiet=0
             else
-              echo "::warning::Could not approve run $id ($name)."
-              failed=$((failed + 1))
+              quiet=$((quiet + 1))
+              # Approving our own run re-enters this workflow, where the loop
+              # guard makes it a no-op -- so silence really does mean done.
+              if [ "$approved" -gt 0 ] && [ "$quiet" -ge 6 ]; then
+                break
+              fi
             fi
+            sleep 5
           done
 
           if [ "$approved" -gt 0 ]; then
@@ -397,9 +413,7 @@ jobs:
             exit 0
           fi
 
-          if [ -z "$parked" ]; then
-            echo "::warning::No parked pull_request runs found for $NEW_SHA."
-          fi
+          echo "::warning::No parked pull_request run for $NEW_SHA could be approved."
 
           if [ -z "${CI_WORKFLOWS// /}" ]; then
             echo "::warning::Nothing approved and no ci-workflows given -- the PR's checks will stay on the old commit."
