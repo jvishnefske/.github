@@ -1,0 +1,62 @@
+# Gates for this repository. There is no application code here -- the
+# deliverable is a workflow -- so the gates are: the workflow parses and
+# lints, its inline shell is clean, and the input-validation logic behaves.
+#
+# A bug here breaks every caller at once and can rewrite their branches, so
+# this runs on pull requests and on main.
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Checks
+    runs-on: ubuntu-latest
+    env:
+      # Pinned: a new release of a linter must not change whether this gate
+      # passes, and these versions are what the fix was verified against.
+      ACTIONLINT_VERSION: 1.7.12
+      SHELLCHECK_VERSION: v0.11.0
+      PYYAML_VERSION: 6.0.3
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.0.0
+
+      - name: Install shellcheck
+        run: |
+          set -euo pipefail
+          url=https://github.com/koalaman/shellcheck/releases/download/$SHELLCHECK_VERSION/shellcheck-$SHELLCHECK_VERSION.linux.x86_64.tar.xz
+          curl -fsSL "$url" | tar -xJ -C "$RUNNER_TEMP" --strip-components=1 \
+            "shellcheck-$SHELLCHECK_VERSION/shellcheck"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Install actionlint
+        run: |
+          set -euo pipefail
+          url=https://github.com/rhysd/actionlint/releases/download/v$ACTIONLINT_VERSION/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz
+          curl -fsSL "$url" | tar -xz -C "$RUNNER_TEMP" actionlint
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Lint the workflows
+        # actionlint shells out to shellcheck for every `run:` block, so this
+        # covers the inline scripts too.
+        run: |
+          set -euo pipefail
+          shellcheck --version
+          actionlint -color
+
+      - name: Lint the test scripts
+        run: shellcheck tests/*.sh
+
+      - name: Test the formatter-list resolution
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet "pyyaml==$PYYAML_VERSION"
+          bash tests/resolve-formatters.test.sh
