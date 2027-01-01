@@ -33,7 +33,7 @@ jobs:
         run: |
           set -euo pipefail
           url=https://github.com/koalaman/shellcheck/releases/download/$SHELLCHECK_VERSION/shellcheck-$SHELLCHECK_VERSION.linux.x86_64.tar.xz
-          curl -fsSL "$url" | tar -xJ -C "$RUNNER_TEMP" --strip-components=1 \
+          curl --proto '=https' --tlsv1.2 -fsSL "$url" | tar -xJ -C "$RUNNER_TEMP" --strip-components=1 \
             "shellcheck-$SHELLCHECK_VERSION/shellcheck"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
@@ -41,7 +41,7 @@ jobs:
         run: |
           set -euo pipefail
           url=https://github.com/rhysd/actionlint/releases/download/v$ACTIONLINT_VERSION/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz
-          curl -fsSL "$url" | tar -xz -C "$RUNNER_TEMP" actionlint
+          curl --proto '=https' --tlsv1.2 -fsSL "$url" | tar -xz -C "$RUNNER_TEMP" actionlint
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
       - name: Lint the workflows
@@ -58,5 +58,5 @@ jobs:
       - name: Test the formatter-list resolution
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet "pyyaml==$PYYAML_VERSION"
+          python3 -m pip install --quiet --only-binary :all: "pyyaml==$PYYAML_VERSION"
           bash tests/resolve-formatters.test.sh

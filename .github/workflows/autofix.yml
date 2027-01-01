@@ -196,7 +196,7 @@ jobs:
         run: |
           set -euo pipefail
           url=https://github.com/mvdan/sh/releases/download/$SHFMT_VERSION/shfmt_${SHFMT_VERSION}_linux_amd64
-          curl -fsSL -o "$RUNNER_TEMP/shfmt" "$url"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/shfmt" "$url"
           chmod +x "$RUNNER_TEMP/shfmt"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
@@ -205,7 +205,7 @@ jobs:
         run: |
           set -euo pipefail
           url=https://github.com/tamasfe/taplo/releases/download/$TAPLO_VERSION/taplo-linux-x86_64.gz
-          curl -fsSL "$url" | gzip -d > "$RUNNER_TEMP/taplo"
+          curl --proto '=https' --tlsv1.2 -fsSL "$url" | gzip -d > "$RUNNER_TEMP/taplo"
           chmod +x "$RUNNER_TEMP/taplo"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
